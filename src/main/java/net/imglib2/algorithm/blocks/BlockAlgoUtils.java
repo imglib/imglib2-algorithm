@@ -34,6 +34,9 @@
 package net.imglib2.algorithm.blocks;
 
 import net.imglib2.Interval;
+import net.imglib2.RandomAccessibleInterval;
+import net.imglib2.blocks.PrimitiveBlockWriter;
+import net.imglib2.blocks.PrimitiveBlocks.OnFallback;
 import net.imglib2.cache.img.CachedCellImg;
 import net.imglib2.cache.img.CellLoader;
 import net.imglib2.cache.img.ReadOnlyCachedCellImgFactory;
@@ -41,6 +44,8 @@ import net.imglib2.cache.img.ReadOnlyCachedCellImgOptions;
 import net.imglib2.img.array.ArrayImg;
 import net.imglib2.img.array.ArrayImgFactory;
 import net.imglib2.img.basictypeaccess.array.ArrayDataAccess;
+import net.imglib2.parallel.Parallelization;
+import net.imglib2.parallel.TaskExecutor;
 import net.imglib2.type.NativeType;
 
 /**
@@ -109,4 +114,60 @@ public class BlockAlgoUtils
 		blocks.copy( interval, dest );
 		return img;
 	}
+
+
+	/**
+	 * Fill a {@code target} {@code RandomAccessibleInterval} with data provided
+	 * by {@code blocks}, using multiple threads.
+	 * <p>
+	 * The {@code target} is split into tiles, and each tile is requested from
+	 * {@code blocks} and written into {@code target} (see {@link
+	 * CopyToTarget}). Tiles are processed in parallel by the current {@link
+	 * Parallelization} context's {@link TaskExecutor} (use, e.g., {@link
+	 * Parallelization#runSingleThreaded} or {@link
+	 * Parallelization#runWithNumThreads} to control this). Each thread works
+	 * on its own {@link BlockSupplier#independentCopy() independent copy} of
+	 * {@code blocks}, so {@code blocks} need not be thread-safe.
+	 * <p>
+	 * If {@code tileSize} is not given, a tile size is chosen such that tiles
+	 * have at most {@link CopyToTarget#MAX_DEFAULT_TILE_ELEMENTS} pixels and
+	 * there are enough tiles to keep all threads busy.
+	 * <p>
+	 * If the {@code target} can only be written by the fall-back implementation
+	 * of {@link PrimitiveBlockWriter}, that fall-back is used silently. If
+	 * {@code target} is empty, nothing is done.
+	 * <p>
+	 * This is the convenient variant. To choose how to handle the fall-back,
+	 * or to use a specific {@code TaskExecutor}, use {@link
+	 * CopyToTarget#copyToTarget(BlockSupplier, RandomAccessibleInterval,
+	 * OnFallback, TaskExecutor, int...) CopyToTarget.copyToTarget}, which also
+	 * documents the tiling and threading in detail.
+	 *
+	 * @param blocks
+	 * 		provides data to be copied
+	 * @param target
+	 * 		the target to be filled
+	 * @param tileSize
+	 * 		(optional) dimensions of a request to the {@code blocks} supplier.
+	 * 		{@code tileSize} is expanded or truncated to the necessary size. For
+	 * 		example, if {@code tileSize=={64}} and {@code blocks} is 3D, then
+	 * 		{@code tileSize} is expanded to {@code {64, 64, 64}}. Tiles at the
+	 * 		max border of {@code target} are truncated.
+	 * @param <T>
+	 * 		pixel type
+	 *
+	 * @throws IllegalArgumentException
+	 * 		if {@code blocks} and {@code target} differ in dimensionality, or
+	 * 		if {@code target} cannot be written at all (see {@link
+	 * 		CopyToTarget#create}).
+	 */
+	public static < T extends NativeType< T > >
+	void copyToTarget(
+			final BlockSupplier< T > blocks,
+			final RandomAccessibleInterval< T > target,
+			final int... tileSize )
+	{
+		CopyToTarget.copyToTarget( blocks, target, OnFallback.ACCEPT, Parallelization.getTaskExecutor(), tileSize );
+	}
+
 }
