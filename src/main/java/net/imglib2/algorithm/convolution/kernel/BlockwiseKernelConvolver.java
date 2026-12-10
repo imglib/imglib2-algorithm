@@ -46,9 +46,12 @@ import net.imglib2.algorithm.blocks.BlockAlgoUtils;
 import net.imglib2.algorithm.blocks.BlockSupplier;
 import net.imglib2.algorithm.blocks.ClampType;
 import net.imglib2.algorithm.blocks.ComputationType;
+import net.imglib2.algorithm.blocks.CopyToTarget;
 import net.imglib2.algorithm.blocks.UnaryBlockOperator;
 import net.imglib2.algorithm.blocks.convolve.Convolve;
+import net.imglib2.blocks.PrimitiveBlockWriter;
 import net.imglib2.blocks.PrimitiveBlocks;
+import net.imglib2.blocks.PrimitiveBlocks.OnFallback;
 import net.imglib2.loops.ClassCopyProvider;
 import net.imglib2.loops.IntervalChunks;
 import net.imglib2.loops.LoopBuilder;
@@ -78,6 +81,22 @@ final class BlockwiseKernelConvolver
 	 */
 	private static final long MAX_BLOCK_SIZE = 1 << 16;
 
+	/**
+	 * Selects how convolved blocks are written to the target, for
+	 * benchmarking (see {@code BlockwiseKernelConvolverBenchmark}).
+	 * <p>
+	 * {@code false} (default) writes with {@link CopyToTarget}. {@code true}
+	 * uses the previous write-back with {@link LoopBuilder} ({@link
+	 * #convolveBlock(BlockSupplier, BiConsumer, Interval,
+	 * RandomAccessibleInterval) convolveBlock}).
+	 * <p>
+	 * Read when a block convolver is created, i.e., once per {@code
+	 * LineConvolution.process}. Either way, {@link #create} decides between
+	 * the blockwise and the per-line path in the same way, so that the two
+	 * write-backs are compared on the same work.
+	 */
+	static boolean useLoopBuilderWriteBack = false;
+
 	private BlockwiseKernelConvolver()
 	{}
 
@@ -85,7 +104,9 @@ final class BlockwiseKernelConvolver
 	 * Returns a thread-safe {@link Consumer} that convolves blocks of
 	 * {@code target} with {@code kernel} along dimension {@code d}, or
 	 * {@code null} if {@code source} cannot be copied with
-	 * {@link PrimitiveBlocks} or the source or target type is not supported.
+	 * {@link PrimitiveBlocks}, {@code target} cannot be written with
+	 * {@link PrimitiveBlockWriter}, or the source or target type is not
+	 * supported.
 	 */
 	static Consumer< Interval > create( final Kernel1D kernel, final RandomAccessible< ? > source, final RandomAccessibleInterval< ? > target, final int d )
 	{
@@ -96,22 +117,34 @@ final class BlockwiseKernelConvolver
 
 		final Kernel1D[] kernels = new Kernel1D[ target.numDimensions() ];
 		kernels[ d ] = kernel;
-		final BlockSupplier< ? > blocks;
 		try
 		{
-			blocks = convolvedBlocks( source, Cast.unchecked( targetType ), kernels );
+			final BlockSupplier< ? > blocks = convolvedBlocks( source, Cast.unchecked( targetType ), kernels );
+			return blockConvolver( blocks, target, d );
 		}
 		catch ( final IllegalArgumentException e )
 		{
-			// source cannot be copied with PrimitiveBlocks, or its type is not supported
+			// source cannot be copied with PrimitiveBlocks, target cannot be
+			// written with PrimitiveBlockWriter (not even by the fall-back), or
+			// the source or target type is not supported
 			return null;
 		}
-		return blockConvolver( blocks, target, d );
 	}
 
+	/**
+	 * @throws IllegalArgumentException
+	 * 		if {@code target} cannot be written with {@link PrimitiveBlockWriter}
+	 * 		(not even by the fall-back)
+	 */
 	private static < T extends NativeType< T > > Consumer< Interval > blockConvolver( final BlockSupplier< T > blocks, final RandomAccessibleInterval< ? > target, final int d )
 	{
+		final CopyToTarget< T > copyToTarget = CopyToTarget.create( Cast.< RandomAccessibleInterval< T > >unchecked( target ), OnFallback.ACCEPT ).threadSafe();
+
+		// NB: Only used by the alternative (LoopBuilder) write-back, which can be
+		// switched in for benchmarking (see useLoopBuilderWriteBack).
 		final BiConsumer< T, T > copy = copyAction( blocks.getType() );
+		final boolean loopBuilderWriteBack = useLoopBuilderWriteBack;
+
 		return block -> {
 			final long[] lineStartsMax = block.maxAsLongArray();
 			lineStartsMax[ d ] = block.min( d );
@@ -121,7 +154,11 @@ final class BlockwiseKernelConvolver
 			{
 				final long[] max = chunk.maxAsLongArray();
 				max[ d ] = block.max( d );
-				convolveBlock( blocks, copy, new FinalInterval( chunk.minAsLongArray(), max ), target );
+				final Interval interval = new FinalInterval( chunk.minAsLongArray(), max );
+				if ( loopBuilderWriteBack )
+					convolveBlock( blocks, copy, interval, target );
+				else
+					copyToTarget.copy( blocks, interval );
 			}
 		};
 	}
@@ -150,6 +187,11 @@ final class BlockwiseKernelConvolver
 		return pt.equals( FLOAT ) || pt.getByteCount() < FLOAT.getByteCount();
 	}
 
+	/**
+	 * Alternative write-back with {@link LoopBuilder}, as used before {@link
+	 * CopyToTarget}. Kept to switch back and forth for benchmarking (see
+	 * {@link #useLoopBuilderWriteBack}).
+	 */
 	private static < T extends NativeType< T > > void convolveBlock( final BlockSupplier< T > blocks, final BiConsumer< T, T > copy, final Interval block, final RandomAccessibleInterval< ? > target )
 	{
 		final RandomAccessibleInterval< T > values = BlockAlgoUtils.arrayImg( blocks, block );

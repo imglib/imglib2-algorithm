@@ -11,13 +11,13 @@
  * %%
  * Redistribution and use in source and binary forms, with or without
  * modification, are permitted provided that the following conditions are met:
- * 
+ *
  * 1. Redistributions of source code must retain the above copyright notice,
  *    this list of conditions and the following disclaimer.
  * 2. Redistributions in binary form must reproduce the above copyright notice,
  *    this list of conditions and the following disclaimer in the documentation
  *    and/or other materials provided with the distribution.
- * 
+ *
  * THIS SOFTWARE IS PROVIDED BY THE COPYRIGHT HOLDERS AND CONTRIBUTORS "AS IS"
  * AND ANY EXPRESS OR IMPLIED WARRANTIES, INCLUDING, BUT NOT LIMITED TO, THE
  * IMPLIED WARRANTIES OF MERCHANTABILITY AND FITNESS FOR A PARTICULAR PURPOSE
@@ -33,10 +33,15 @@
  */
 package net.imglib2.algorithm.convolution.kernel;
 
+import java.util.Arrays;
 import java.util.Random;
 import java.util.concurrent.TimeUnit;
 
+import net.imglib2.algorithm.blocks.BlockAlgoUtils;
+import net.imglib2.algorithm.blocks.BlockSupplier;
+import net.imglib2.algorithm.blocks.convolve.Convolve;
 import net.imglib2.algorithm.gauss3.Gauss3;
+import net.imglib2.blocks.PrimitiveBlocks;
 import net.imglib2.img.Img;
 import net.imglib2.img.ImgFactory;
 import net.imglib2.img.array.ArrayImgFactory;
@@ -63,6 +68,8 @@ import org.openjdk.jmh.annotations.State;
 import org.openjdk.jmh.annotations.Warmup;
 import org.openjdk.jmh.runner.Runner;
 import org.openjdk.jmh.runner.RunnerException;
+import org.openjdk.jmh.runner.options.CommandLineOptionException;
+import org.openjdk.jmh.runner.options.CommandLineOptions;
 import org.openjdk.jmh.runner.options.Options;
 import org.openjdk.jmh.runner.options.OptionsBuilder;
 
@@ -70,23 +77,54 @@ import org.openjdk.jmh.runner.options.OptionsBuilder;
  * Measures {@link Gauss3#gauss} on a 200³ image for several pixel types, image
  * types, and thread counts. {@code array} and {@code cell} images take the
  * {@link BlockwiseKernelConvolver} path, {@code list} images the per-line path.
+ * <p>
+ * {@code writeBack} selects how {@code BlockwiseKernelConvolver} writes
+ * convolved blocks to the target ({@code copyToTarget}, the default, or the
+ * previous {@code loopBuilder}; see {@link
+ * BlockwiseKernelConvolver#useLoopBuilderWriteBack}). It only affects the
+ * {@code gauss3} benchmark on {@code array} and {@code cell} images; {@code
+ * blocksGauss} does not go through {@code BlockwiseKernelConvolver}.
+ * <p>
+ * {@code tileSize} is the tile size for {@code blocksGauss} ({@link
+ * BlockAlgoUtils#copyToTarget}): {@code auto} lets {@code copyToTarget}
+ * choose, {@code N} means {@code N} in every dimension, {@code AxBxC} gives
+ * the size per dimension ({@code x}, because JMH splits {@code -p} values on
+ * commas). It only affects {@code blocksGauss}.
+ * <p>
+ * JMH runs every benchmark for every combination of parameters, so {@code
+ * gauss3} would be repeated for each {@code tileSize}, and {@code blocksGauss}
+ * for each {@code writeBack}. Run them separately, e.g., {@code
+ * BlockwiseKernelConvolverBenchmark.gauss3 -p tileSize=auto} and {@code
+ * BlockwiseKernelConvolverBenchmark.blocksGauss -p writeBack=copyToTarget}.
  */
 @Fork( 1 )
 @State( Scope.Benchmark )
-@Warmup( iterations = 5, time = 1, timeUnit = TimeUnit.SECONDS )
-@Measurement( iterations = 10, time = 1, timeUnit = TimeUnit.SECONDS )
+@Warmup( iterations = 5, time = 500, timeUnit = TimeUnit.MILLISECONDS )
+@Measurement( iterations = 5, time = 500, timeUnit = TimeUnit.MILLISECONDS )
 @BenchmarkMode( Mode.AverageTime )
 @OutputTimeUnit( TimeUnit.MILLISECONDS )
 public class BlockwiseKernelConvolverBenchmark
 {
 	@Param( { "float", "double", "u8", "u16" } )
+//	@Param( { "float", "u8" } )
 	public String type;
 
-	@Param( { "array", "cell", "list" } )
+//	@Param( { "array", "cell", "list" } )
+	@Param( { "array", "cell" } )
+//	@Param( { "array" } )
 	public String img;
 
 	@Param( { "1", "all" } )
+//	@Param( { "1" } )
 	public String threads;
+
+	@Param( { "copyToTarget", "loopBuilder" } )
+	public String writeBack;
+
+//	@Param( { "auto", "32", "64", "128", "256" } )
+//	@Param( { "auto", "64", "128" } )
+	@Param( { "auto" } )
+	public String tileSize;
 
 	private static final double SIGMA = 2.0;
 
@@ -96,9 +134,20 @@ public class BlockwiseKernelConvolverBenchmark
 
 	private Img< ? extends RealType< ? > > target;
 
+	private int[] tileSizeArray;
+
 	@Setup
 	public void setup()
 	{
+		switch ( writeBack )
+		{
+		case "copyToTarget": BlockwiseKernelConvolver.useLoopBuilderWriteBack = false; break;
+		case "loopBuilder": BlockwiseKernelConvolver.useLoopBuilderWriteBack = true; break;
+		default: throw new IllegalArgumentException( writeBack );
+		}
+		tileSizeArray = tileSize.equals( "auto" )
+				? new int[ 0 ]
+				: Arrays.stream( tileSize.split( "x" ) ).mapToInt( Integer::parseInt ).toArray();
 		source = create();
 		target = create();
 		final Random random = new Random( 42 );
@@ -132,6 +181,22 @@ public class BlockwiseKernelConvolverBenchmark
 		return factory.create( SIZE );
 	}
 
+//	@Benchmark
+	public void blocksGauss()
+	{
+		if ( threads.equals( "1" ) )
+			Parallelization.runSingleThreaded( this::runBlocks );
+		else
+			runBlocks();
+	}
+
+	@SuppressWarnings( { "unchecked", "rawtypes" } )
+	private void runBlocks()
+	{
+		final BlockSupplier< ? > blocks = BlockSupplier.of( Views.extendBorder( ( Img ) source ) ).andThen( Convolve.gauss( SIGMA ) );
+		BlockAlgoUtils.copyToTarget( blocks, ( Img ) target, tileSizeArray );
+	}
+
 	@Benchmark
 	public void gauss3()
 	{
@@ -147,11 +212,18 @@ public class BlockwiseKernelConvolverBenchmark
 		Gauss3.gauss( SIGMA, Views.extendBorder( ( Img ) source ), ( Img ) target );
 	}
 
-	public static void main( final String[] args ) throws RunnerException
+	/**
+	 * Without arguments, runs all benchmarks in this class. With arguments,
+	 * takes the usual JMH command line, e.g., {@code
+	 * BlockwiseKernelConvolverBenchmark.blocksGauss -p writeBack=copyToTarget}.
+	 */
+	public static void main( final String[] args ) throws RunnerException, CommandLineOptionException
 	{
-		final Options options = new OptionsBuilder()
-				.include( BlockwiseKernelConvolverBenchmark.class.getSimpleName() )
-				.build();
+		final Options options = args.length > 0
+				? new CommandLineOptions( args )
+				: new OptionsBuilder()
+						.include( BlockwiseKernelConvolverBenchmark.class.getSimpleName() )
+						.build();
 		new Runner( options ).run();
 	}
 }
