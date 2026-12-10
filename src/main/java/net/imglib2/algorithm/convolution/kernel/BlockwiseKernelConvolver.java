@@ -46,9 +46,12 @@ import net.imglib2.algorithm.blocks.BlockAlgoUtils;
 import net.imglib2.algorithm.blocks.BlockSupplier;
 import net.imglib2.algorithm.blocks.ClampType;
 import net.imglib2.algorithm.blocks.ComputationType;
+import net.imglib2.algorithm.blocks.CopyToTarget;
 import net.imglib2.algorithm.blocks.UnaryBlockOperator;
 import net.imglib2.algorithm.blocks.convolve.Convolve;
+import net.imglib2.blocks.PrimitiveBlockWriter;
 import net.imglib2.blocks.PrimitiveBlocks;
+import net.imglib2.blocks.PrimitiveBlocks.OnFallback;
 import net.imglib2.loops.ClassCopyProvider;
 import net.imglib2.loops.IntervalChunks;
 import net.imglib2.loops.LoopBuilder;
@@ -85,7 +88,9 @@ final class BlockwiseKernelConvolver
 	 * Returns a thread-safe {@link Consumer} that convolves blocks of
 	 * {@code target} with {@code kernel} along dimension {@code d}, or
 	 * {@code null} if {@code source} cannot be copied with
-	 * {@link PrimitiveBlocks} or the source or target type is not supported.
+	 * {@link PrimitiveBlocks}, {@code target} cannot be written with
+	 * {@link PrimitiveBlockWriter}, or the source or target type is not
+	 * supported.
 	 */
 	static Consumer< Interval > create( final Kernel1D kernel, final RandomAccessible< ? > source, final RandomAccessibleInterval< ? > target, final int d )
 	{
@@ -96,22 +101,33 @@ final class BlockwiseKernelConvolver
 
 		final Kernel1D[] kernels = new Kernel1D[ target.numDimensions() ];
 		kernels[ d ] = kernel;
-		final BlockSupplier< ? > blocks;
 		try
 		{
-			blocks = convolvedBlocks( source, Cast.unchecked( targetType ), kernels );
+			final BlockSupplier< ? > blocks = convolvedBlocks( source, Cast.unchecked( targetType ), kernels );
+			return blockConvolver( blocks, target, d );
 		}
 		catch ( final IllegalArgumentException e )
 		{
-			// source cannot be copied with PrimitiveBlocks, or its type is not supported
+			// source cannot be copied with PrimitiveBlocks, target cannot be
+			// written with PrimitiveBlockWriter (not even by the fall-back), or
+			// the source or target type is not supported
 			return null;
 		}
-		return blockConvolver( blocks, target, d );
 	}
 
+	/**
+	 * @throws IllegalArgumentException
+	 * 		if {@code target} cannot be written with {@link PrimitiveBlockWriter}
+	 * 		(not even by the fall-back)
+	 */
 	private static < T extends NativeType< T > > Consumer< Interval > blockConvolver( final BlockSupplier< T > blocks, final RandomAccessibleInterval< ? > target, final int d )
 	{
+		final CopyToTarget< T > copyToTarget = CopyToTarget.create( Cast.< RandomAccessibleInterval< T > >unchecked( target ), OnFallback.ACCEPT ).threadSafe();
+
+		// NB: Only used by the alternative (LoopBuilder) write-back below, which
+		// can be switched in for benchmarking.
 		final BiConsumer< T, T > copy = copyAction( blocks.getType() );
+
 		return block -> {
 			final long[] lineStartsMax = block.maxAsLongArray();
 			lineStartsMax[ d ] = block.min( d );
@@ -121,7 +137,8 @@ final class BlockwiseKernelConvolver
 			{
 				final long[] max = chunk.maxAsLongArray();
 				max[ d ] = block.max( d );
-				convolveBlock( blocks, copy, new FinalInterval( chunk.minAsLongArray(), max ), target );
+				copyToTarget.copy( blocks, new FinalInterval( chunk.minAsLongArray(), max ) );
+//				convolveBlock( blocks, copy, new FinalInterval( chunk.minAsLongArray(), max ), target );
 			}
 		};
 	}
@@ -150,6 +167,11 @@ final class BlockwiseKernelConvolver
 		return pt.equals( FLOAT ) || pt.getByteCount() < FLOAT.getByteCount();
 	}
 
+	/**
+	 * Alternative write-back with {@link LoopBuilder}, as used before {@link
+	 * CopyToTarget}. Kept to switch back and forth for benchmarking (see the
+	 * commented-out call in {@link #blockConvolver}).
+	 */
 	private static < T extends NativeType< T > > void convolveBlock( final BlockSupplier< T > blocks, final BiConsumer< T, T > copy, final Interval block, final RandomAccessibleInterval< ? > target )
 	{
 		final RandomAccessibleInterval< T > values = BlockAlgoUtils.arrayImg( blocks, block );
