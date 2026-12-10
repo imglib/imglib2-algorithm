@@ -81,6 +81,22 @@ final class BlockwiseKernelConvolver
 	 */
 	private static final long MAX_BLOCK_SIZE = 1 << 16;
 
+	/**
+	 * Selects how convolved blocks are written to the target, for
+	 * benchmarking (see {@code BlockwiseKernelConvolverBenchmark}).
+	 * <p>
+	 * {@code false} (default) writes with {@link CopyToTarget}. {@code true}
+	 * uses the previous write-back with {@link LoopBuilder} ({@link
+	 * #convolveBlock(BlockSupplier, BiConsumer, Interval,
+	 * RandomAccessibleInterval) convolveBlock}).
+	 * <p>
+	 * Read when a block convolver is created, i.e., once per {@code
+	 * LineConvolution.process}. Either way, {@link #create} decides between
+	 * the blockwise and the per-line path in the same way, so that the two
+	 * write-backs are compared on the same work.
+	 */
+	static boolean useLoopBuilderWriteBack = false;
+
 	private BlockwiseKernelConvolver()
 	{}
 
@@ -124,9 +140,10 @@ final class BlockwiseKernelConvolver
 	{
 		final CopyToTarget< T > copyToTarget = CopyToTarget.create( Cast.< RandomAccessibleInterval< T > >unchecked( target ), OnFallback.ACCEPT ).threadSafe();
 
-		// NB: Only used by the alternative (LoopBuilder) write-back below, which
-		// can be switched in for benchmarking.
+		// NB: Only used by the alternative (LoopBuilder) write-back, which can be
+		// switched in for benchmarking (see useLoopBuilderWriteBack).
 		final BiConsumer< T, T > copy = copyAction( blocks.getType() );
+		final boolean loopBuilderWriteBack = useLoopBuilderWriteBack;
 
 		return block -> {
 			final long[] lineStartsMax = block.maxAsLongArray();
@@ -137,8 +154,11 @@ final class BlockwiseKernelConvolver
 			{
 				final long[] max = chunk.maxAsLongArray();
 				max[ d ] = block.max( d );
-				copyToTarget.copy( blocks, new FinalInterval( chunk.minAsLongArray(), max ) );
-//				convolveBlock( blocks, copy, new FinalInterval( chunk.minAsLongArray(), max ), target );
+				final Interval interval = new FinalInterval( chunk.minAsLongArray(), max );
+				if ( loopBuilderWriteBack )
+					convolveBlock( blocks, copy, interval, target );
+				else
+					copyToTarget.copy( blocks, interval );
 			}
 		};
 	}
@@ -169,8 +189,8 @@ final class BlockwiseKernelConvolver
 
 	/**
 	 * Alternative write-back with {@link LoopBuilder}, as used before {@link
-	 * CopyToTarget}. Kept to switch back and forth for benchmarking (see the
-	 * commented-out call in {@link #blockConvolver}).
+	 * CopyToTarget}. Kept to switch back and forth for benchmarking (see
+	 * {@link #useLoopBuilderWriteBack}).
 	 */
 	private static < T extends NativeType< T > > void convolveBlock( final BlockSupplier< T > blocks, final BiConsumer< T, T > copy, final Interval block, final RandomAccessibleInterval< ? > target )
 	{
