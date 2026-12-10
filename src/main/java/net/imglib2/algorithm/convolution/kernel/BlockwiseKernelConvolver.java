@@ -33,34 +33,31 @@
  */
 package net.imglib2.algorithm.convolution.kernel;
 
-import static net.imglib2.type.PrimitiveType.FLOAT;
-
-import java.util.function.BiConsumer;
-import java.util.function.Consumer;
-
 import net.imglib2.FinalInterval;
 import net.imglib2.Interval;
 import net.imglib2.RandomAccessible;
 import net.imglib2.RandomAccessibleInterval;
-import net.imglib2.algorithm.blocks.BlockAlgoUtils;
 import net.imglib2.algorithm.blocks.BlockSupplier;
 import net.imglib2.algorithm.blocks.ClampType;
 import net.imglib2.algorithm.blocks.ComputationType;
+import net.imglib2.algorithm.blocks.CopyToTarget;
 import net.imglib2.algorithm.blocks.UnaryBlockOperator;
 import net.imglib2.algorithm.blocks.convolve.Convolve;
+import net.imglib2.blocks.PrimitiveBlockWriter;
 import net.imglib2.blocks.PrimitiveBlocks;
-import net.imglib2.loops.ClassCopyProvider;
+import net.imglib2.blocks.PrimitiveBlocks.OnFallback;
 import net.imglib2.loops.IntervalChunks;
-import net.imglib2.loops.LoopBuilder;
 import net.imglib2.type.NativeType;
 import net.imglib2.type.PrimitiveType;
-import net.imglib2.type.Type;
 import net.imglib2.type.numeric.RealType;
 import net.imglib2.type.numeric.real.DoubleType;
 import net.imglib2.type.numeric.real.FloatType;
 import net.imglib2.util.Cast;
 import net.imglib2.util.Intervals;
-import net.imglib2.view.Views;
+
+import java.util.function.Consumer;
+
+import static net.imglib2.type.PrimitiveType.FLOAT;
 
 /**
  * Convolves blocks of lines with {@link Convolve}, i.e., many lines at once.
@@ -85,7 +82,9 @@ final class BlockwiseKernelConvolver
 	 * Returns a thread-safe {@link Consumer} that convolves blocks of
 	 * {@code target} with {@code kernel} along dimension {@code d}, or
 	 * {@code null} if {@code source} cannot be copied with
-	 * {@link PrimitiveBlocks} or the source or target type is not supported.
+	 * {@link PrimitiveBlocks}, {@code target} cannot be written with
+	 * {@link PrimitiveBlockWriter}, or the source or target type is not
+	 * supported.
 	 */
 	static Consumer< Interval > create( final Kernel1D kernel, final RandomAccessible< ? > source, final RandomAccessibleInterval< ? > target, final int d )
 	{
@@ -96,22 +95,29 @@ final class BlockwiseKernelConvolver
 
 		final Kernel1D[] kernels = new Kernel1D[ target.numDimensions() ];
 		kernels[ d ] = kernel;
-		final BlockSupplier< ? > blocks;
 		try
 		{
-			blocks = convolvedBlocks( source, Cast.unchecked( targetType ), kernels );
+			final BlockSupplier< ? > blocks = convolvedBlocks( source, Cast.unchecked( targetType ), kernels );
+			return blockConvolver( blocks, target, d );
 		}
 		catch ( final IllegalArgumentException e )
 		{
-			// source cannot be copied with PrimitiveBlocks, or its type is not supported
+			// source cannot be copied with PrimitiveBlocks, target cannot be
+			// written with PrimitiveBlockWriter (not even by the fall-back), or
+			// the source or target type is not supported
 			return null;
 		}
-		return blockConvolver( blocks, target, d );
 	}
 
+	/**
+	 * @throws IllegalArgumentException
+	 * 		if {@code target} cannot be written with {@link PrimitiveBlockWriter}
+	 * 		(not even by the fall-back)
+	 */
 	private static < T extends NativeType< T > > Consumer< Interval > blockConvolver( final BlockSupplier< T > blocks, final RandomAccessibleInterval< ? > target, final int d )
 	{
-		final BiConsumer< T, T > copy = copyAction( blocks.getType() );
+		final CopyToTarget< T > copyToTarget = CopyToTarget.create( Cast.< RandomAccessibleInterval< T > >unchecked( target ), OnFallback.ACCEPT ).threadSafe();
+
 		return block -> {
 			final long[] lineStartsMax = block.maxAsLongArray();
 			lineStartsMax[ d ] = block.min( d );
@@ -121,7 +127,8 @@ final class BlockwiseKernelConvolver
 			{
 				final long[] max = chunk.maxAsLongArray();
 				max[ d ] = block.max( d );
-				convolveBlock( blocks, copy, new FinalInterval( chunk.minAsLongArray(), max ), target );
+				final Interval interval = new FinalInterval( chunk.minAsLongArray(), max );
+				copyToTarget.copy( blocks, interval );
 			}
 		};
 	}
@@ -148,40 +155,5 @@ final class BlockwiseKernelConvolver
 	{
 		final PrimitiveType pt = type.getNativeTypeFactory().getPrimitiveType();
 		return pt.equals( FLOAT ) || pt.getByteCount() < FLOAT.getByteCount();
-	}
-
-	private static < T extends NativeType< T > > void convolveBlock( final BlockSupplier< T > blocks, final BiConsumer< T, T > copy, final Interval block, final RandomAccessibleInterval< ? > target )
-	{
-		final RandomAccessibleInterval< T > values = BlockAlgoUtils.arrayImg( blocks, block );
-		final RandomAccessibleInterval< T > targetBlock = Views.interval( Cast.unchecked( target ), block );
-		LoopBuilder.setImages( values, targetBlock ).forEachPixel( copy );
-	}
-
-	/**
-	 * Copies of {@link CopyAction}, one per target type class.
-	 * <p>
-	 * LoopBuilder compiles one loop per action class. Separate classes keep the
-	 * JIT profiles of the target types apart. A shared action makes whichever
-	 * type runs second much slower on Java 8.
-	 */
-	@SuppressWarnings( "rawtypes" )
-	private static final ClassCopyProvider< BiConsumer > COPY_ACTIONS = new ClassCopyProvider<>( CopyAction.class, BiConsumer.class );
-
-	private static < T extends Type< T > > BiConsumer< T, T > copyAction( final T type )
-	{
-		return Cast.unchecked( COPY_ACTIONS.newInstanceForKey( type.getClass() ) );
-	}
-
-	/**
-	 * Sets the second argument to the first. Public, so that
-	 * {@link ClassCopyProvider} can copy it.
-	 */
-	public static final class CopyAction< T extends Type< T > > implements BiConsumer< T, T >
-	{
-		@Override
-		public void accept( final T source, final T target )
-		{
-			target.set( source );
-		}
 	}
 }
