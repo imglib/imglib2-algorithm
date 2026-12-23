@@ -463,7 +463,7 @@ public class Grids
 
 	/**
 	 * Convenience method to create {@link Function} that maps a block minimum
-	 * into a {@link Pair} of {@link Interval} and {@link long[]} that specify
+	 * into a {@link Pair} of {@link Interval} and {@code long[]} that specify
 	 * the block and its position in grid coordinates.
 	 *
 	 * @param min
@@ -472,7 +472,7 @@ public class Grids
 	 *            maximum of the grid
 	 * @param blockSize
 	 *            regular size of blocks in the grid
-	 * @return {@link Pair} of {@link Interval} and {@link long[]} that specify
+	 * @return {@link Pair} of {@link Interval} and {@code long[]} that specify
 	 *         the block and its position in grid coordinates. Blocks are
 	 *         cropped
 	 */
